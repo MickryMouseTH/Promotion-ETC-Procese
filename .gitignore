@@ -1,0 +1,26 @@
+# Secrets — never commit DB credentials or encryption keys
+*_config.json
+*.key
+
+# Dry-run output
+dry_run_*.csv
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# PyInstaller build artifacts
+build/
+dist/
+*.spec
+
+# Logs
+*.log
+logs/
+
+# OS
+.DS_Store
+Thumbs.db

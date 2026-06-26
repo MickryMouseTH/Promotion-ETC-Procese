@@ -1,0 +1,6 @@
+# Runtime dependencies for Promotion-ETC-Procese
+# Install with: pip install -r requirements.txt
+
+pyodbc>=5.0          # SQL Server connectivity (requires an ODBC driver on the host)
+loguru>=0.7          # Logging (used by LogLibrary)
+cryptography>=42.0   # Encrypts secret values in the JSON config / key file
