@@ -9,7 +9,7 @@ from datetime import datetime
 
 # ----------------------- Configuration Values -----------------------
 Program_Name = "Promotion-ETC-Procese"
-Program_Version = "1.0.2"
+Program_Version = "1.1.0"
 # ---------------------------------------------------------------------
 
 # Default configuration for database connections and logging
@@ -22,7 +22,9 @@ default_config = {
         "ODBC_Driver": "ODBC Driver 17 for SQL Server",
         "QUERY_LIMIT": 100,
         "Back_date": 7,
-        "Start_Date": "2026-06-26 00:00:00.000"
+        "Start_Date": "2026-06-26 00:00:00.000",
+        "DEADLOCK_RETRY": 3,          # Extra attempts on a SQL Server deadlock (error 1205).
+        "DEADLOCK_RETRY_DELAY": 1     # Seconds to wait between deadlock retries.
     },
     "Promotion_DB":{
         "DB_SERVER": "",
@@ -30,6 +32,8 @@ default_config = {
         "DB_USERNAME": "",
         "DB_PASSWORD": "",
         "ODBC_Driver": "ODBC Driver 17 for SQL Server",
+        "DEADLOCK_RETRY": 3,          # Extra attempts on a SQL Server deadlock (error 1205).
+        "DEADLOCK_RETRY_DELAY": 1     # Seconds to wait between deadlock retries.
     },
     "RETRY_INTERVAL": 10,  # seconds
     "Dry_Run": False,         # True = run one cycle and export CSV instead of writing to DB.
@@ -59,6 +63,52 @@ def _redacted(value):
         else:
             masked[k] = v
     return masked
+
+def is_duplicate_key_error(exc):
+    """Return True if a pyodbc exception is a SQL Server duplicate-key violation.
+
+    SQL Server raises error 2627 (PRIMARY KEY / UNIQUE constraint) or 2601
+    (unique index) with SQLSTATE 23000 on a duplicate insert. A duplicate means
+    the row already exists, so it is treated as already processed (mark it and
+    move on) rather than a failure to retry forever.
+    """
+    text = str(exc).lower()
+    if "2627" in text or "2601" in text or "duplicate key" in text:
+        return True
+    # pyodbc stores the SQLSTATE and driver message in exc.args.
+    for arg in getattr(exc, "args", ()):
+        s = str(arg).lower()
+        if "2627" in s or "2601" in s or "duplicate key" in s:
+            return True
+    return False
+
+def is_deadlock_error(exc):
+    """Return True if a pyodbc exception is a SQL Server deadlock victim (error 1205).
+
+    A deadlock is transient: the server picked this session as the victim and
+    rolled its transaction back. Retrying the same statement usually succeeds.
+    """
+    text = str(exc).lower()
+    if "1205" in text or "deadlock" in text:
+        return True
+    for arg in getattr(exc, "args", ()):
+        s = str(arg).lower()
+        if "1205" in s or "deadlock" in s:
+            return True
+    return False
+
+def _set_deadlock_priority_low(cursor):
+    """Make this session the preferred deadlock victim.
+
+    This is a background/ETL job: when it deadlocks with online (OLTP) traffic it
+    should yield rather than abort a user transaction. Paired with the per-row
+    deadlock-retry loops, the job simply retries after being chosen as victim,
+    which greatly reduces the chance of a deadlock surfacing as a hard failure.
+    """
+    try:
+        cursor.execute("SET DEADLOCK_PRIORITY LOW;")
+    except Exception as e:
+        logger.debug(f"Could not set DEADLOCK_PRIORITY LOW: {e}")
 
 def get_Tolldb_connection(config):
     """
@@ -122,6 +172,7 @@ def get_Toll_Transactions(config):
             return []
 
         cursor = conn.cursor()
+        _set_deadlock_priority_low(cursor)
         SQL_Select = f"""
             SELECT top {config.get('QUERY_LIMIT', 100)}
             dpt.DMTPX_ID as DMTPX_ID
@@ -218,39 +269,74 @@ def insert_Toll_Transactions(config, transactions):
             return {getattr(t, "TRANS_NO", None) for t in transactions}
 
         cursor = conn.cursor()
+        _set_deadlock_priority_low(cursor)
+        deadlock_retry = config.get('DEADLOCK_RETRY', 3)
+        retry_delay = config.get('DEADLOCK_RETRY_DELAY', 1)
         inserted_count = 0
-        for transaction in transactions:
-            try:
-                cursor.execute(SQL_Check, transaction.TRANS_NO)
-                exists = cursor.fetchone()[0]
-                if exists:
-                    logger.info(f"Transaction {transaction.TRANS_NO} already exists. Skipping insert.")
-                    continue
-                cursor.execute(
-                    SQL_Insert,
-                    transaction.TRANS_NO,
-                    transaction.TRX_DATETIME,
-                    transaction.TSB_ID,
-                    transaction.PLAZA_ID,
-                    transaction.LANE_ID,
-                    transaction.PRICE,
-                    transaction.PAN_NO,
-                    transaction.SEND_DATETIME,
-                    transaction.CREATE_BY,
-                    transaction.CREATE_DATETIME,
-                    transaction.UPDATE_BY,
-                    transaction.UPDATE_DATETIME,
-                )
-                conn.commit()
-                inserted_count += 1
-                logger.debug(f"Inserted transaction {transaction.TRANS_NO} into Promotion Toll database.")
-            except Exception as e:
-                # Non-duplicate failure: roll back just this row and flag it so the
-                # caller skips the Toll-DB update (it will be retried next run).
-                logger.error(f"Error inserting transaction {getattr(transaction, 'TRANS_NO', None)}: {e}")
-                conn.rollback()
-                failed_trans_nos.add(getattr(transaction, "TRANS_NO", None))
-        logger.info(f"Inserted {inserted_count} new transactions into the Toll database.")
+        existed_count = 0
+        duplicate_count = 0
+        failed_count = 0
+        total = len(transactions)
+        for index, transaction in enumerate(transactions, start=1):
+            trans_no = getattr(transaction, "TRANS_NO", None)
+            attempt = 0
+            while True:
+                attempt += 1
+                try:
+                    cursor.execute(SQL_Check, transaction.TRANS_NO)
+                    exists = cursor.fetchone()[0]
+                    if exists:
+                        existed_count += 1
+                        logger.info(f"[{index}/{total}] Transaction {trans_no} already exists. Skipping insert.")
+                        break
+                    cursor.execute(
+                        SQL_Insert,
+                        transaction.TRANS_NO,
+                        transaction.TRX_DATETIME,
+                        transaction.TSB_ID,
+                        transaction.PLAZA_ID,
+                        transaction.LANE_ID,
+                        transaction.PRICE,
+                        transaction.PAN_NO,
+                        transaction.SEND_DATETIME,
+                        transaction.CREATE_BY,
+                        transaction.CREATE_DATETIME,
+                        transaction.UPDATE_BY,
+                        transaction.UPDATE_DATETIME,
+                    )
+                    conn.commit()
+                    inserted_count += 1
+                    logger.debug(f"[{index}/{total}] Inserted transaction {trans_no} into Promotion Toll database.")
+                    break
+                except Exception as e:
+                    conn.rollback()
+                    # Duplicate key (row inserted concurrently / pre-check race): the
+                    # row already exists, so treat it as processed. It must be marked
+                    # in the Toll DB and NOT retried forever.
+                    if is_duplicate_key_error(e):
+                        duplicate_count += 1
+                        logger.info(f"[{index}/{total}] Transaction {trans_no} duplicate key; treated as already processed.")
+                        break
+                    # Deadlock victim (error 1205): transient. Retry the same row a
+                    # few times before giving up.
+                    if is_deadlock_error(e) and attempt <= deadlock_retry:
+                        logger.warning(
+                            f"[{index}/{total}] Deadlock inserting {trans_no} "
+                            f"(attempt {attempt}/{deadlock_retry}); retrying in {retry_delay}s."
+                        )
+                        time.sleep(retry_delay)
+                        continue
+                    # Any other failure (or deadlock retries exhausted): flag this
+                    # row so the caller skips its Toll-DB update. It stays unmarked
+                    # and is retried on the next run. NEVER mark a failed row.
+                    failed_count += 1
+                    logger.error(f"[{index}/{total}] Error inserting transaction {trans_no}: {e}")
+                    failed_trans_nos.add(trans_no)
+                    break
+        logger.info(
+            f"Insert summary: inserted={inserted_count}, already_existed={existed_count}, "
+            f"duplicate_key={duplicate_count}, failed={failed_count} (total={total})."
+        )
 
     except Exception as e:
         logger.error(f"Error inserting transactions: {e}")
@@ -277,6 +363,9 @@ def update_Toll_Transactions(config, transactions):
             return
 
         cursor = conn.cursor()
+        _set_deadlock_priority_low(cursor)
+        deadlock_retry = config.get('DEADLOCK_RETRY', 3)
+        retry_delay = config.get('DEADLOCK_RETRY_DELAY', 1)
         SQL_Update = """
             UPDATE DMT_PASSING_TRANSACTION
             SET DMTPX_PROMOTION_DATE = getdate()
@@ -284,12 +373,51 @@ def update_Toll_Transactions(config, transactions):
             and DMTPX_TRX_DATETIME BETWEEN DATEADD(SECOND, -1, ?) AND DATEADD(SECOND, 1, ?)
         """
         updated_count = 0
-        for transaction in transactions:
-            cursor.execute(SQL_Update, transaction.DMTPX_ID, transaction.TRX_DATETIME, transaction.TRX_DATETIME)
-            updated_count += 1
-            #logger.info(f"Transaction {transaction.DMTPX_ID} updated successfully.")
-        conn.commit()
-        logger.info(f"Updated {updated_count} transactions in the Toll database.")
+        no_match_count = 0
+        failed_count = 0
+        total = len(transactions)
+        for index, transaction in enumerate(transactions, start=1):
+            dmtpx_id = getattr(transaction, "DMTPX_ID", None)
+            trx_dt = getattr(transaction, "TRX_DATETIME", None)
+            attempt = 0
+            while True:
+                attempt += 1
+                try:
+                    cursor.execute(SQL_Update, transaction.DMTPX_ID, transaction.TRX_DATETIME, transaction.TRX_DATETIME)
+                    # rowcount == 0 means the DMTPX_ID + datetime window matched no
+                    # row, so the promotion date was NOT set: warn instead of
+                    # failing silently.
+                    if cursor.rowcount == 0:
+                        conn.commit()
+                        no_match_count += 1
+                        logger.warning(
+                            f"[{index}/{total}] Update affected 0 rows "
+                            f"(DMTPX_ID={dmtpx_id}, TRX_DATETIME={trx_dt}); not marked."
+                        )
+                        break
+                    conn.commit()
+                    updated_count += 1
+                    logger.debug(f"[{index}/{total}] Updated DMTPX_ID={dmtpx_id} (TRX_DATETIME={trx_dt}).")
+                    break
+                except Exception as e:
+                    # Roll back just this row so one failure does not poison the batch.
+                    conn.rollback()
+                    # Deadlock victim (error 1205): transient. Retry the same row a
+                    # few times before giving up.
+                    if is_deadlock_error(e) and attempt <= deadlock_retry:
+                        logger.warning(
+                            f"[{index}/{total}] Deadlock updating DMTPX_ID={dmtpx_id} "
+                            f"(attempt {attempt}/{deadlock_retry}); retrying in {retry_delay}s."
+                        )
+                        time.sleep(retry_delay)
+                        continue
+                    failed_count += 1
+                    logger.error(f"[{index}/{total}] Error updating DMTPX_ID={dmtpx_id}: {e}")
+                    break
+        logger.info(
+            f"Update summary: updated={updated_count}, no_match={no_match_count}, "
+            f"failed={failed_count} (total={total})."
+        )
 
     except Exception as e:
         logger.error(f"Error updating transaction: {e}")
@@ -320,6 +448,10 @@ def match_transactions_by_pan(transactions, promotions):
         for promotion in promotions
     }
     promotion_keys.discard("")
+    logger.info(
+        f"Matching {len(transactions)} transactions against {len(promotions)} promotions "
+        f"({len(promotion_keys)} unique PAN keys)."
+    )
 
     matched_transactions = []
     for transaction in transactions:
@@ -329,6 +461,7 @@ def match_transactions_by_pan(transactions, promotions):
                 f"Promotion found for PAN {transaction.PAN_NO} in transaction {transaction.DMTPX_ID}."
             )
             matched_transactions.append(transaction)
+    logger.info(f"Matched {len(matched_transactions)} transactions by PAN.")
     return matched_transactions
 
 def main(config):
